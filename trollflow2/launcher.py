@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import signal
+import threading
 import traceback
 from collections import OrderedDict
 from contextlib import suppress
@@ -459,25 +460,32 @@ def process_jobs(workers, jobs, produced_files):
         try:
             for wrk in workers:
                 cwrk = wrk.copy()
+                alarm_set = False
                 try:
                     if "timeout" in cwrk:
-                        def _timeout_handler(signum, frame, wrk=wrk):
-                            raise TimeoutError(
-                                f"Timeout for {wrk['fun']!s} expired "
-                                f"after {wrk['timeout']:.1f} seconds, "
-                                "giving up")
+                        timeout = cwrk.pop("timeout")
+                        # Signal handlers can only be set from the main thread,
+                        # so the timeout can't be enforced in threaded/test mode.
+                        if threading.current_thread() is threading.main_thread():
+                            def _timeout_handler(signum, frame, wrk=wrk):
+                                raise TimeoutError(
+                                    f"Timeout for {wrk['fun']!s} expired "
+                                    f"after {wrk['timeout']:.1f} seconds, "
+                                    "giving up")
 
-                        signal.signal(signal.SIGALRM, _timeout_handler)
-                        # using setitimer because it accepts floats,
-                        # unlike signal.alarm
-                        signal.setitimer(signal.ITIMER_REAL,
-                                         cwrk.pop("timeout"))
+                            signal.signal(signal.SIGALRM, _timeout_handler)
+                            # using setitimer because it accepts floats,
+                            # unlike signal.alarm
+                            signal.setitimer(signal.ITIMER_REAL, timeout)
+                            alarm_set = True
+                        else:
+                            logger.warning(f"Not running in the main thread, ignoring "
+                                           f"timeout for {wrk['fun']!s}")
                     cwrk.pop('fun')(job, **cwrk)
                 finally:
                     # Cancel the alarm after each worker, even if the
-                    # worker raised. The timeout key was already popped
-                    # from the copy above, so check the original dict.
-                    if "timeout" in wrk:
+                    # worker raised.
+                    if alarm_set:
                         signal.setitimer(signal.ITIMER_REAL, 0)
         except AbortProcessing as err:
             logger.warning(str(err))
