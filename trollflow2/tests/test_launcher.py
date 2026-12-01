@@ -883,6 +883,27 @@ class TestProcess(TestCase):
         process(self.msg, "prod_list", self.queue)
         assert calls == ["fast", "slow"]
 
+    def test_timeout_in_thread(self, caplog):
+        """Test that a worker with a timeout can run outside the main thread."""
+        from threading import Thread
+
+        self.expand.return_value = {"workers": [{"fun": self.fake_plugin, "timeout": 0.05}]}
+        errors = []
+
+        def target():
+            try:
+                process(self.msg, "prod_list", self.queue)
+            except Exception as err:
+                errors.append(err)
+
+        thread = Thread(target=target)
+        with caplog.at_level(logging.WARNING):
+            thread.start()
+            thread.join()
+        assert errors == []
+        self.fake_plugin.assert_called_once()
+        assert "ignoring timeout" in caplog.text
+
 
 def test_workers_initialized():
     """Test that the config loading works when workers are defined."""
