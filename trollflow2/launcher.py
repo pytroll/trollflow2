@@ -38,7 +38,9 @@ import traceback
 from collections import OrderedDict
 from contextlib import suppress
 from datetime import datetime
-from queue import Empty
+from queue import Empty, LifoQueue
+from typing import Any
+from threading import Thread
 from urllib.parse import urlsplit
 
 import yaml
@@ -59,7 +61,6 @@ from trollflow2.plugins import AbortProcessing
 logger = logging.getLogger(__name__)
 DEFAULT_PRIORITY = 999
 VALID_MESSAGE_TYPES = ("file", "dataset", "collection")
-
 
 def tuple_constructor(loader, node):
     """Construct a tuple."""
@@ -188,12 +189,14 @@ class Runner:
     """Class that handles all the administration around running on a product list."""
 
     def __init__(self, product_list, connection_parameters=None,
-                 test_message=None, threaded=False):
+                 test_message=None, threaded=False,
+                 queued_processing=False):
         """Set up the runner."""
         self.product_list = product_list
         self.connection_parameters = connection_parameters
         self.test_message = get_test_message(test_message)
         self.threaded = threaded
+        self.queued_processing = queued_processing
 
     def run(self):
         """Spawn one or multiple subprocesses or threads to run the jobs from the product list."""
@@ -231,25 +234,84 @@ class Runner:
         self._run_product_list_on_messages(messages, process, Thread)
 
     def _run_subprocess(self, messages):
-        """Run in a subprocess, with queued logging."""
+        """
+        Run in a subprocess, with queued logging.
+        If queued_processing of messages is set to true, shift incoming messages to a LIFO-queue.
+
+        Args:
+            messages (generator): Listener container with incoming messages
+        """
         logger.debug("Launching trollflow2 with subprocesses")
-        self._run_product_list_on_messages(messages, queue_logged_process, create_logged_process)
+        if self.queued_processing:
+            logger.debug("Processing with LIFO-queue")
+            _ = self._messages_to_queue(messages)
+        else:
+            self._run_product_list_on_messages(messages, queue_logged_process, create_logged_process)
 
     def _run_product_list_on_messages(self, messages, target_fun, process_creator):
         """Run the product list on the messages."""
         for msg in messages:
-            produced_files_queue = get_manager().Queue()
-            kwargs = dict(produced_files=produced_files_queue, prod_list=self.product_list)
-            proc = process_creator(target=target_fun, args=(msg,), kwargs=kwargs)
-            start_time = datetime.now()
-            proc.start()
-            proc.join()
-            try:
-                exitcode = proc.exitcode
-            except AttributeError:
-                exitcode = 0
-            check_results(produced_files_queue, start_time, exitcode)
+            self._run_product_list(msg, target_fun, process_creator)
 
+    def _messages_to_queue(self,messages: Any)->LifoQueue:
+        """
+        Create LIFO-queue as Thread. Incoming messages are added to queue.
+
+        Args:
+            messages (generator): Listener container with incoming messages
+
+        Returns:
+            LifoQueue
+        """
+
+        q_messages = LifoQueue()
+        Thread(target=self._run_product_list_on_queue,
+               args=(q_messages, queue_logged_process,
+                     create_logged_process),
+               daemon=True).start()
+        for msg in messages:
+            q_messages.put(msg)
+            logger.debug(
+                "Message added to queue. Current length of queue: %s",
+                q_messages.qsize()
+            )
+
+        return q_messages
+
+    def _run_product_list_on_queue(self, q_messages, target_fun, process_creator):
+        """
+        Get the next message from queue and forward for processing.
+
+        Args:
+            q_messages (queue.LifoQueue): Queue with messages
+            target_fun (Callable): function that starts processing of a message
+            process_creator (Callable): function creating a logged processing context
+        """
+        while True:
+            msg = q_messages.get()
+            self._run_product_list(msg, target_fun, process_creator)
+
+
+    def _run_product_list(self, msg, target_fun, process_creator):
+        """
+        Start processing products for message 'msg'.
+
+        Args:
+            msg (posttroll.message.Message): posttroll message to process
+            target_fun (Callable): function that starts processing of a message
+            process_creator (Callable): function creating a logged processing context
+        """
+        produced_files_queue = get_manager().Queue()
+        kwargs = dict(produced_files=produced_files_queue, prod_list=self.product_list)
+        proc = process_creator(target=target_fun, args=(msg,), kwargs=kwargs)
+        start_time = datetime.now()
+        proc.start()
+        proc.join()
+        try:
+            exitcode = proc.exitcode
+        except AttributeError:
+            exitcode = 0
+        check_results(produced_files_queue, start_time, exitcode)
 
 def get_area_priorities(product_list):
     """Get processing priorities and names for areas."""
@@ -561,9 +623,10 @@ def launch(args_in):
         product_list = args.pop("product_list")
         test_message = args.pop("test_message")
         threaded = args.pop("threaded")
+        queued = args.pop("queued_processing")
         connection_parameters = args
 
-        runner = Runner(product_list, connection_parameters, test_message, threaded)
+        runner = Runner(product_list, connection_parameters, test_message, threaded, queued)
         runner.run()
 
 
@@ -590,6 +653,9 @@ def parse_args(args_in):
                         type=str, required=False)
     parser.add_argument("-t", "--threaded",
                         help="Run the product generation in threads instead of processes.",
+                        action='store_true')
+    parser.add_argument("-q","--queued_processing",
+                        help="Run the processing from a queue instead of sequential processing of incoming messages.",
                         action='store_true')
 
     parser.add_argument("-c", "--log-config",

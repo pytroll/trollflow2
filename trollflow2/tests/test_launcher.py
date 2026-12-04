@@ -1235,3 +1235,67 @@ def touch_worker(job, **kwargs):
     """A worker that proves it ran by creating a file."""
     with open(job["product_list"]["proof_file"], "w") as fd:
         fd.write("I ran successfully inside a process!")
+
+
+class TestQueue:
+    """ Tests for queued processing of messages."""
+    def test_messages_to_queue(self, monkeypatch):
+        """Tests shifting of messages to queue"""
+        from trollflow2.launcher import Runner
+        from posttroll.message import Message
+
+        msg1 = Message("/my/topic", atype="file", data={"filename": "foo", "start_time": "2026-08-20T06:00:00"})
+        msg2 = Message("/my/topic", atype="file", data={"filename": "foo", "start_time": "2026-08-20T07:00:00"})
+        msg3 = Message("/my/topic", atype="file", data={"filename": "foo", "start_time": "2026-08-20T08:00:00"})
+
+        thread_mock = mock.MagicMock()
+        monkeypatch.setattr("threading.Thread", thread_mock)
+        prod_list = {"product_list": {}}
+        runner = Runner(prod_list)
+        messages = (msg for msg in [msg1,msg2,msg3])
+        q = runner._messages_to_queue(messages)
+
+        assert q.qsize() == 3
+        assert q.get() == msg3
+        assert q.get() == msg2
+        assert q.get() == msg1
+
+    def test_queue_flag(self,tmp_path):
+        """Tests if '-q' flag activates LIFO-queue processing"""
+        with mock.patch("trollflow2.launcher._create_listener_from_connection_parameters") as listener_creator, \
+                mock.patch("trollflow2.launcher.Runner._run_product_list_on_queue"), \
+                mock.patch("trollflow2.launcher.logging_on"), \
+                mock.patch("trollflow2.launcher.Runner._messages_to_queue") as queue_mock, \
+                mock.patch("trollflow2.launcher.Runner._run_product_list_on_messages") as message_mock:
+            from posttroll.message import Message
+            from pyfakefs.fake_filesystem_unittest import Patcher
+
+            msg = Message("/my/topic", atype="file", data={"filename": "foo"})
+            listener_creator.return_value.output_queue.get.side_effect = [msg, KeyboardInterrupt]
+
+            with Patcher() as patcher:
+                fs =patcher.fs
+                tmp_path = "/tmpdir/"
+                fs.create_dir(tmp_path)
+                config_filename = "/tmpdir/myconfig.yaml"
+                fs.create_file(config_filename, contents=yaml_test_minimal)
+
+                # with -q flag
+                try:
+                    launch(["my_topic", config_filename, "-q"])
+                except KeyboardInterrupt:
+                    pass
+                queue_mock.assert_called_once()
+                message_mock.assert_not_called()
+
+                # without -q flag
+                queue_mock.reset_mock()
+                message_mock.reset_mock()
+                try:
+                    launch(["my_topic", config_filename])
+                except KeyboardInterrupt:
+                    pass
+                message_mock.assert_called_once()
+                queue_mock.assert_not_called()
+
+                fs.remove_object(config_filename)
