@@ -348,6 +348,42 @@ class TestMessageToJobs:
         assert upath.fs.to_json() == jsonfs
 
 
+    def test_message_to_jobs_creates_each_filesystem_once(self, tmp_path):
+        """Test that the files of one archive share one filesystem instance."""
+        from zipfile import ZipFile
+
+        from trollflow2.launcher import message_to_jobs
+
+        members = ["product/image.tif", "product/metadata.xml", "product/annotation.xml"]
+        archives = [tmp_path / "first.zip", tmp_path / "second.zip"]
+        for archive in archives:
+            with ZipFile(archive, "w") as zf:
+                for member in members:
+                    zf.writestr(member, "very important data")
+
+        dataset = [{"filesystem": {"cls": "fsspec.implementations.zip:ZipFileSystem", "protocol": "zip",
+                                   "args": [], "fo": str(archive)},
+                    "uid": member,
+                    "uri": "zip://" + member,
+                    "path": member}
+                   for archive in archives for member in members]
+        msg = mock.MagicMock()
+        msg.data = {"dataset": dataset}
+        prodlist = yaml.load(yaml_test_minimal, Loader=UnsafeLoader)  # noqa
+
+        from fsspec.implementations.zip import ZipFileSystem
+        with mock.patch.object(ZipFileSystem, "__init__", autospec=True,
+                               side_effect=ZipFileSystem.__init__) as create_filesystem:
+            jobs = message_to_jobs(msg, prodlist)
+
+        fsfiles = jobs[999]["input_filenames"]
+        assert create_filesystem.call_count == 2
+        assert len(fsfiles) == 6
+        assert all(fsfile.fs is fsfiles[0].fs for fsfile in fsfiles[:3])
+        assert all(fsfile.fs is fsfiles[3].fs for fsfile in fsfiles[3:])
+        assert fsfiles[0].fs is not fsfiles[3].fs
+        assert [fsfile.open("r").read() for fsfile in fsfiles] == ["very important data"] * 6
+
     def test_message_to_jobs_fsspec(self):
         """Test transforming a message containing file system specification."""
         with mock.patch.dict("sys.modules", {"fsspec": mock.MagicMock(),
