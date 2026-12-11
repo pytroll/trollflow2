@@ -295,6 +295,36 @@ def format_decoration(fmat, fmat_config):
     return fmat_config_local
 
 
+#: NetCDF format names accepted by :meth:`xarray.Dataset.to_netcdf` when using
+#: Satpy's ``cf`` writer.  Any other ``format`` value configured under
+#: ``formats`` (such as ``"nc"``, used in ``fname_pattern`` and published
+#: message metadata) must not be forwarded to the ``cf`` writer.
+NETCDF_FORMATS = frozenset({
+    "NETCDF4",
+    "NETCDF4_CLASSIC",
+    "NETCDF3_64BIT",
+    "NETCDF3_CLASSIC",
+    "NETCDF3_64BIT_OFFSET",
+    "NETCDF3_64BIT_DATA",
+})
+
+
+def _sanitize_writer_kwargs(fmat, fmat_config):
+    """Return writer keyword arguments with trollflow2-only keys removed."""
+    kwargs = format_decoration(fmat, fmat_config)
+    # these keyword arguments are used by the trollflow2 plugin but not
+    # by satpy writers
+    for name in {"fname_pattern", "dispatch", "output_dir",
+                 "use_tmp_file", "staging_zone"}:
+        kwargs.pop(name, None)
+    if (
+        kwargs.get("writer") == "cf"
+        and str(kwargs.get("format", "")).upper() not in NETCDF_FORMATS
+    ):
+        kwargs.pop("format", None)
+    return kwargs
+
+
 def save_dataset(scns, fmat, fmat_config, renames, compute=False):
     """Save one dataset to file.
 
@@ -304,15 +334,10 @@ def save_dataset(scns, fmat, fmat_config, renames, compute=False):
     try:
         with prepared_filename(fmat, renames) as filename:
             res = fmat.get('resolution', DEFAULT)
-            kwargs = fmat_config.copy()
-            kwargs = format_decoration(fmat, fmat_config)
-            # these keyword arguments are used by the trollflow2 plugin but not
-            # by satpy writers
-            for name in {"fname_pattern", "dispatch", "output_dir",
-                         "use_tmp_file", "staging_zone"}:
-                kwargs.pop(name, None)
+            kwargs = _sanitize_writer_kwargs(fmat, fmat_config)
             if isinstance(fmat['product'], (tuple, list, set)):
-                kwargs.pop('format')
+                if kwargs.get("writer") != "cf":
+                    kwargs.pop('format', None)
                 dsids = []
                 for prod in fmat['product']:
                     dsids.append(_create_data_query(prod, res))
