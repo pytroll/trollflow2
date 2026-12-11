@@ -396,7 +396,7 @@ class TestSaveDatasets(TestCase):
                                      fill_value=0, format="jpg", writer="simple_image"),
                            mock.call(dsid.return_value, compute=False,
                                      filename=os.path.join("/tmp", "NOAA-15_20190217_0600_omerc_bb_ct.nc"),
-                                     format="nc", writer="cf"),
+                                     writer="cf"),
                            mock.call(dsid.return_value, compute=False,
                                      filename=os.path.join("/tmp",
                                                            "NOAA-15_20190217_0600_omerc_bb_cloud_top_height.tif"),
@@ -619,6 +619,100 @@ class TestSaveDatasets(TestCase):
         for absent in {"use_tmp_file", "staging_zone", "output_dir",
                        "fname_pattern", "dispatch", "call_on_done"}:
             assert absent not in job["resampled_scenes"]["euron1"].mock_calls[0].kwargs.keys()
+
+    def test_save_datasets_cf_writer_with_nc_format(self, tmp_path):
+        """Test saving a single dataset with writer='cf' and format='nc' (issue #189)."""
+        from satpy import Scene
+
+        from trollflow2.plugins import save_datasets
+
+        area = create_area_def("test", 4326, area_extent=[0, 0, 10, 10], shape=(4, 4))
+        scn = Scene()
+        scn["ct"] = xr.DataArray(
+            da.ones((4, 4), dtype=np.float32),
+            dims=("y", "x"),
+            attrs={"area": area, "name": "ct"},
+        )
+
+        produced = queue.Queue()
+        job = {
+            "input_mda": input_mda,
+            "produced_files": produced,
+            "resampled_scenes": {"omerc_bb": scn},
+            "product_list": {
+                "product_list": {
+                    "output_dir": str(tmp_path),
+                    "fname_pattern": "{start_time:%Y%m%d_%H%M}_{productname}.{format}",
+                    "areas": {
+                        "omerc_bb": {
+                            "products": {
+                                "ct": {
+                                    "productname": "ct",
+                                    "formats": [
+                                        {"format": "nc", "writer": "cf"},
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }
+
+        save_datasets(job)
+
+        expected_file = tmp_path / "20190217_0600_ct.nc"
+        assert expected_file.exists()
+        assert expected_file.stat().st_size > 0
+        assert produced.get_nowait() == str(expected_file)
+        # The format key remains intact on fmat_config for downstream plugins (e.g. FilePublisher).
+        fmt_cfg = job["product_list"]["product_list"]["areas"]["omerc_bb"]["products"]["ct"]["formats"][0]
+        assert fmt_cfg["format"] == "nc"
+
+    def test_save_datasets_cf_writer_explicit_netcdf_format_and_missing_format(self, tmp_path):
+        """Test cf writer preserves valid NetCDF format names and handles omitted format on multi-dataset."""
+        from trollflow2.plugins import save_datasets
+
+        scn = mock.Mock()
+        job = {
+            "input_mda": input_mda,
+            "produced_files": queue.Queue(),
+            "resampled_scenes": {"omerc_bb": scn},
+            "product_list": {
+                "product_list": {
+                    "output_dir": str(tmp_path),
+                    "fname_pattern": "{productname}.nc",
+                    "areas": {
+                        "omerc_bb": {
+                            "products": {
+                                "ct": {
+                                    "productname": "ct_classic",
+                                    "formats": [
+                                        {"format": "NETCDF4_CLASSIC", "writer": "cf"},
+                                    ],
+                                },
+                                ("ct", "ctth"): {
+                                    "productname": "ct_and_ctth",
+                                    "formats": [
+                                        {"writer": "cf"},
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }
+
+        with mock.patch("trollflow2.plugins.compute_writer_results"):
+            save_datasets(job)
+
+        assert scn.save_dataset.call_count == 1
+        assert scn.save_dataset.call_args.kwargs["format"] == "NETCDF4_CLASSIC"
+        assert scn.save_dataset.call_args.kwargs["writer"] == "cf"
+        assert scn.save_datasets.call_count == 1
+        assert "format" not in scn.save_datasets.call_args.kwargs
+        assert scn.save_datasets.call_args.kwargs["writer"] == "cf"
 
 
 def _create_job_for_save_datasets():
