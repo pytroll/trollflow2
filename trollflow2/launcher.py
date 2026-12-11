@@ -50,8 +50,7 @@ except ImportError:
     ListenerContainer = None
 
 from trollflow2 import get_manager
-from trollflow2.dict_tools import (DEFAULT_FORMATS, gen_dict_extract,
-                                   plist_iter)
+from trollflow2.dict_tools import DEFAULT_FORMATS, gen_dict_extract, plist_iter
 from trollflow2.logging import (create_logged_process, logging_on,
                                 queued_logging)
 from trollflow2.plugins import AbortProcessing
@@ -344,8 +343,17 @@ def _create_fs_files(filenames, filesystems):
 
     from fsspec.spec import AbstractFileSystem
     from satpy.readers import FSFile
-    fsfiles = [FSFile(filename, AbstractFileSystem.from_json(json.dumps(filesystem)))
-               for filename, filesystem in zip(filenames, filesystems)]
+
+    # Files of the same archive or bucket come with identical filesystem descriptions. Creating the filesystem
+    # can be expensive (eg indexing a compressed tar archive), and not all filesystems are cached by fsspec, so
+    # make sure we create each of them only once.
+    created_filesystems = {}
+    fsfiles = []
+    for filename, filesystem in zip(filenames, filesystems):
+        description = json.dumps(filesystem)
+        if description not in created_filesystems:
+            created_filesystems[description] = AbstractFileSystem.from_json(description)
+        fsfiles.append(FSFile(filename, created_filesystems[description]))
     return fsfiles
 
 
